@@ -1688,76 +1688,87 @@ fn brace_span(ext: &str, lines: &[&str], start_idx: usize) -> (usize, bool) {
     (lines.len(), false)
 }
 
+fn scan_python_line(raw: &str, in_triple: &mut Option<&[u8; 3]>, paren_depth: &mut i32) {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    while i < bytes.len() {
+        if let Some(delim) = *in_triple {
+            if bytes[i..].starts_with(delim) {
+                *in_triple = None;
+                i += 3;
+            } else if bytes[i] == b'\\' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_sq {
+            if bytes[i] == b'\\' {
+                i += 2;
+            } else {
+                if bytes[i] == b'\'' {
+                    in_sq = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if in_dq {
+            if bytes[i] == b'\\' {
+                i += 2;
+            } else {
+                if bytes[i] == b'"' {
+                    in_dq = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'#' {
+            break;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            *in_triple = Some(b"\"\"\"");
+            i += 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"'''") {
+            *in_triple = Some(b"'''");
+            i += 3;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'(' | b'[' | b'{' => *paren_depth += 1,
+            b')' | b']' | b'}' => *paren_depth = (*paren_depth - 1).max(0),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Ignore apparent declarations inside docstrings and continued expressions.
+pub(crate) fn python_statement_starts(lines: &[&str]) -> Vec<bool> {
+    let mut in_triple = None;
+    let mut parens = 0;
+    lines.iter().map(|line| {
+        let start = in_triple.is_none() && parens == 0;
+        scan_python_line(line, &mut in_triple, &mut parens);
+        start
+    }).collect()
+}
+
 fn find_python_span_end(lines: &[&str], start_idx: usize) -> usize {
     let base_indent = lines[start_idx].len() - lines[start_idx].trim_start().len();
     let mut last_non_blank = start_idx;
     let mut in_triple: Option<&[u8; 3]> = None;
     let mut paren_depth: i32 = 0;
 
-    let scan_line_state = |raw: &str, in_triple: &mut Option<&[u8; 3]>, paren_depth: &mut i32| {
-        let bytes = raw.as_bytes();
-        let mut i = 0usize;
-        let mut in_sq = false;
-        let mut in_dq = false;
-        while i < bytes.len() {
-            if let Some(delim) = *in_triple {
-                if bytes[i..].starts_with(delim) {
-                    *in_triple = None;
-                    i += 3;
-                } else if bytes[i] == b'\\' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_sq {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else {
-                    if bytes[i] == b'\'' {
-                        in_sq = false;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            if in_dq {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else {
-                    if bytes[i] == b'"' {
-                        in_dq = false;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i] == b'#' {
-                break;
-            }
-            if bytes[i..].starts_with(b"\"\"\"") {
-                *in_triple = Some(b"\"\"\"");
-                i += 3;
-                continue;
-            }
-            if bytes[i..].starts_with(b"'''") {
-                *in_triple = Some(b"'''");
-                i += 3;
-                continue;
-            }
-            match bytes[i] {
-                b'\'' => in_sq = true,
-                b'"' => in_dq = true,
-                b'(' | b'[' | b'{' => *paren_depth += 1,
-                b')' | b']' | b'}' => *paren_depth = (*paren_depth - 1).max(0),
-                _ => {}
-            }
-            i += 1;
-        }
-    };
-
-    scan_line_state(lines[start_idx], &mut in_triple, &mut paren_depth);
+    scan_python_line(lines[start_idx], &mut in_triple, &mut paren_depth);
     for (idx, raw) in lines.iter().enumerate().skip(start_idx + 1) {
         let trimmed = raw.trim();
         if in_triple.is_none() && paren_depth == 0 && !trimmed.is_empty() && !trimmed.starts_with('#')
@@ -1770,7 +1781,7 @@ fn find_python_span_end(lines: &[&str], start_idx: usize) -> usize {
         if !trimmed.is_empty() {
             last_non_blank = idx;
         }
-        scan_line_state(raw, &mut in_triple, &mut paren_depth);
+        scan_python_line(raw, &mut in_triple, &mut paren_depth);
     }
     last_non_blank + 1
 }
@@ -2099,20 +2110,24 @@ pub(crate) fn function_end(ext: &str, lines: &[&str], idx: usize, budget: &mut u
         }
         "rs" => strip_rust_visibility(line)
             .split_whitespace()
-            .find(|w| !matches!(*w, "async" | "const" | "unsafe" | "extern" | "\"C\"")) == Some("fn"),
+            .find(|w| !w.starts_with('"') && !matches!(*w, "async" | "const" | "unsafe" | "extern")) == Some("fn"),
         "go" => line.starts_with("func "),
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
-            // An expression-bodied arrow without a semicolon may eat the next function.
-            if line.split_once("=>").is_some_and(|(_, tail)| !tail.trim_start().starts_with('{')) {
-                return None;
-            }
             let decl = line.strip_prefix("export ").unwrap_or(line);
+            let default = decl.starts_with("default ");
             let decl = decl.strip_prefix("default ").unwrap_or(decl);
             let decl = decl.strip_prefix("async ").unwrap_or(decl);
-            decl.starts_with("function ")
-                || (["const ", "let ", "var "].iter().any(|kw| decl.starts_with(kw))
-                    && (decl.contains("=>") || decl.contains("function(") || decl.contains("function (")))
-                || member_decl_name(ext, lines, idx).is_some()
+            let binding = ["const ", "let ", "var "].iter().any(|kw| decl.starts_with(kw));
+            let named = |s: &str| s.starts_with("function ") || s.starts_with("function*");
+            // Look at the final arrow, not a callback type in the parameter list.
+            let arrow = decl.rsplit_once("=>").is_some_and(|(_, tail)| tail.trim_start().starts_with('{'));
+            let expression = binding && decl.split_once('=').is_some_and(|(_, rhs)| {
+                let rhs = rhs.trim_start();
+                let rhs = rhs.strip_prefix("async ").unwrap_or(rhs);
+                named(rhs) || rhs.starts_with("function(")
+            });
+            named(decl) || expression || ((binding || default) && arrow)
+                || ((!decl.contains("=>") || arrow) && member_decl_name(ext, lines, idx).is_some())
         }
         "c" | "cpp" | "cc" | "h" | "hpp" | "cs" | "java" => {
             line.contains('(') && member_decl_name(ext, lines, idx).is_some()

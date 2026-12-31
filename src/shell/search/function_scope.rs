@@ -56,10 +56,15 @@ impl Source {
         let lines: Vec<_> = text.lines().collect();
         // Walk backwards so nested functions win. Bound repeated span scans
         // on deeply nested or malformed input. Unresolved hits stay plain.
+        let python_starts = matches!(self.ext.as_str(), "py" | "pyi")
+            .then(|| crate::builtins_code::python_statement_starts(&lines));
         let mut budget = lines.len() * 4;
         for idx in (0..last.min(lines.len())).rev() {
             if pending.is_empty() || budget == 0 {
                 break;
+            }
+            if python_starts.as_ref().is_some_and(|starts| !starts[idx]) {
+                continue;
             }
             if pending.last_key_value().is_some_and(|(&n, _)| n <= idx) {
                 continue;

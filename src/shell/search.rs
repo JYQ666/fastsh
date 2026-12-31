@@ -7761,6 +7761,26 @@ mod tests {
     }
 
     #[test]
+    fn rg_scope_function_distinguishes_docstrings_and_typed_callbacks() {
+        let dir = canonical_temp_dir("scope_declarations");
+        for (file, header) in [
+            ("a.rs", "pub unsafe extern \"system\" fn run() {"),
+            ("b.ts", "export const run = (cb: () => void) => {"),
+            ("c.js", "export default () => {"),
+            ("d.js", "const run = function work() {"),
+            ("e.js", "function* run() {"),
+        ] {
+            write_file(&dir, file, &format!("{header}\n    needle();\n}}\n"));
+            let (_, out, _) = search(true, &["--scope=function", "needle", file], &dir);
+            assert!(out.contains(&format!("==> {file}:1-3 <==")), "{out}");
+        }
+        write_file(&dir, "sample.py", "def real():\n    \"\"\"\n    def fake():\n        needle()\n    \"\"\"\n    pass\n");
+        let (_, out, _) = search(true, &["--scope=function", "needle", "sample.py"], &dir);
+        assert!(out.contains("==> sample.py:1-6 <=="), "{out}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rg_scope_function_bounds_code_without_dangling_references() {
         let dir = canonical_temp_dir("scope_budget");
         let fill = "    // 界".repeat(80);

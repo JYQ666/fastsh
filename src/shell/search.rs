@@ -7678,9 +7678,9 @@ mod tests {
         assert_eq!(search_stdin(true, &["--heading", "-Hn", "hit"], &dir, b"hit\n").1,
             "<stdin>\n1:hit\n");
 
-        std::fs::write(dir.join("binary"), b"hit\n\0").unwrap();
-        let mixed = search(true, &["--heading", "-n", "hit", "z.txt", "binary"], &dir).1;
-        assert!(mixed.starts_with("z.txt\n1:hit 3\nbinary: binary file matches"), "{mixed}");
+        std::fs::write(dir.join("zz.bin"), b"hit\n\0").unwrap();
+        let mixed = search(true, &["--heading", "-n", "hit", "z.txt", "zz.bin"], &dir).1;
+        assert!(mixed.starts_with("z.txt\n1:hit 3\nzz.bin: binary file matches"), "{mixed}");
 
         let result = run_command("rg --heading -n hit a.txt z.txt | head -n 2", Some(&dir.to_string_lossy()), None)
             .await

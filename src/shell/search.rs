@@ -1945,6 +1945,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("count", Some('c'), Some("count")),
     FlagSpec::flag("counts", None, Some("counts")),
     FlagSpec::usize_range("examples", None, Some("examples"), 1, 10),
+    FlagSpec::str("scope", None, Some("scope")),
     FlagSpec::flag("files", None, Some("files")),
     FlagSpec::flag("quiet", Some('q'), Some("quiet")),
     FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
@@ -2839,8 +2840,13 @@ pub(super) fn run_search_sync(
     };
     let files_with_matches = parsed.has("files_with_matches");
     let count_only = parsed.has("count");
-    let per_pattern_counts = parsed.has("counts");
-    let examples = parsed.last_usize("examples").unwrap_or(0);
+    let function_scope = match parsed.last_str("scope") {
+        Some("function") => true,
+        Some(_) => return Err((2, "rg: --scope expects function".into())),
+        None => false,
+    };
+    let per_pattern_counts = function_scope || parsed.has("counts");
+    let examples = parsed.last_usize("examples").unwrap_or(if function_scope { 2 } else { 0 });
     if examples > 0 {
         if !per_pattern_counts {
             return Err((2, "rg: --examples requires --counts".into()));
@@ -3038,6 +3044,7 @@ pub(super) fn run_search_sync(
             &roots,
             &real_path_args,
             examples,
+            function_scope,
             &patterns,
             matcher_patterns,
             fixed_strings,
@@ -3685,11 +3692,20 @@ pub(super) fn search_cached_tree(
     Ok((code, out, err_out))
 }
 
+mod function_scope;
+
+struct Example {
+    path: String,
+    number: usize,
+    text: String,
+    scope: Option<Arc<function_scope::Snippet>>,
+}
+
 struct PatternCounts {
     totals: Vec<usize>,
     // Each worker keeps only its first N (display path, line number, preview)
-    // tuples per pattern. Merging those lists is independent of walk order.
-    examples: Vec<Vec<(String, usize, String)>>,
+    // examples per pattern. Merging those lists is independent of walk order.
+    examples: Vec<Vec<Example>>,
     limit: usize,
 }
 
@@ -3697,7 +3713,7 @@ impl PatternCounts {
     fn new(patterns: usize, limit: usize) -> Self {
         Self {
             totals: vec![0; patterns],
-            examples: if limit == 0 { Vec::new() } else { vec![Vec::new(); patterns] },
+            examples: if limit == 0 { Vec::new() } else { (0..patterns).map(|_| Vec::new()).collect() },
             limit,
         }
     }
@@ -3714,7 +3730,7 @@ impl PatternCounts {
         let Some(rows) = self.examples.get_mut(id) else { return };
         if rows.len() == self.limit {
             let last = &rows[self.limit - 1];
-            if (path, number) >= (last.0.as_str(), last.1) {
+            if (path, number) >= (last.path.as_str(), last.number) {
                 return;
             }
             rows.pop();
@@ -3740,8 +3756,8 @@ impl PatternCounts {
             let right = if end < line.len() { "…" } else { "" };
             format!("{left}{}{right}", String::from_utf8_lossy(&line[start..end]))
         };
-        let at = rows.partition_point(|(p, n, _)| (p.as_str(), *n) <= (path, number));
-        rows.insert(at, (path.to_owned(), number, preview));
+        let at = rows.partition_point(|r| (r.path.as_str(), r.number) <= (path, number));
+        rows.insert(at, Example { path: path.to_owned(), number, text: preview, scope: None });
     }
 
     fn merge(&mut self, other: Self) {
@@ -3750,21 +3766,30 @@ impl PatternCounts {
         }
         for (rows, more) in self.examples.iter_mut().zip(other.examples) {
             rows.extend(more);
-            rows.sort_unstable();
+            rows.sort_unstable_by(|a, b| {
+                (&a.path, a.number, &a.text).cmp(&(&b.path, b.number, &b.text))
+            });
             rows.truncate(self.limit);
         }
     }
 
     fn render(&self, patterns: &[String]) -> String {
+        let blocks = function_scope::Blocks::new(&self.examples);
         let mut out = String::new();
         for (id, (pattern, total)) in patterns.iter().zip(&self.totals).enumerate() {
             let _ = writeln!(out, "{pattern}\t{total}");
             if let Some(rows) = self.examples.get(id) {
-                for (path, number, text) in rows {
-                    let _ = writeln!(out, "  {path}:{number}:{text}");
+                for row in rows {
+                    let _ = write!(out, "  {}:{}", row.path, row.number);
+                    if !blocks.contains(row) {
+                        out.push(':');
+                        out.push_str(&row.text);
+                    }
+                    out.push('\n');
                 }
             }
         }
+        out.push_str(&blocks.text);
         out
     }
 }
@@ -3775,6 +3800,7 @@ fn run_rg_counts(
     roots: &[PathBuf],
     operands: &[String],
     examples: usize,
+    function_scope: bool,
     patterns: &[String],
     matcher_patterns: &[String],
     fixed_strings: bool,
@@ -3956,9 +3982,17 @@ fn run_rg_counts(
                 };
                 let display = prefixes.as_ref().and_then(|p| p.display(entry.abs_path, entry.multi_root_depth));
                 let path = display.as_deref().unwrap_or(&entry.rel_path);
+                let mut source = if function_scope {
+                    function_scope::Source::new(entry.abs_path)
+                } else {
+                    None
+                };
                 let mut number = 0;
                 let on_line = |line: &[u8]| {
                     number += 1;
+                    if source.as_mut().is_some_and(|s| !s.push(number, line)) {
+                        source = None;
+                    }
                     count_line(line, &mut ws.local, &mut ws.seen, path, number);
                 };
                 let res = match bytes_res {
@@ -3987,6 +4021,8 @@ fn run_rg_counts(
                 if let Err(err) = res {
                     ws.local_errs
                         .push(format!("rg: {}: {err}\n", entry.rel_path));
+                } else if let Some(source) = source {
+                    source.attach(path, &mut ws.local.examples);
                 }
             },
             |mut ws| {
@@ -7646,6 +7682,112 @@ mod tests {
             assert_eq!(String::from_utf8(ran.unwrap().stdout).unwrap(), stdout, "{expr}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_scope_function_shares_bodies_and_keeps_per_pattern_locations() {
+        let dir = canonical_temp_dir("scope_hits");
+        write_file(&dir, "lib.rs", concat!(
+            "pub fn work(\r\n    n: usize,\r\n) {\r\n",
+            "    log(n); // }\r\n    log(2); let s = \"}\";\r\n}\r\n",
+            "fn other() { log(3); }\r\n"
+        ));
+        let args = ["--scope", "function", "-F", "-e", "log(", "-e", "log(2)", "-e", "none", "lib.rs"];
+        let (code, out, err) = search(true, &args, &dir);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, concat!(
+            "log(\t3\n  lib.rs:4\n  lib.rs:5\nlog(2)\t1\n  lib.rs:5\nnone\t0\n",
+            "==> lib.rs:1-6 <==\n  1: pub fn work(\n  2:     n: usize,\n  3: ) {\n",
+            "> 4:     log(n); // }\n> 5:     log(2); let s = \"}\";\n  6: }\n"
+        ));
+        let (code, out, _) = search(true, &["--counts", "--examples=3", "--scope=function", "-F", "log(", "lib.rs"], &dir);
+        assert_eq!(code, 0);
+        assert_eq!(out.matches("==>").count(), 2);
+        assert!(out.contains("==> lib.rs:7-7 <==\n> 7: fn other()"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_scope_function_handles_nested_methods_and_plain_fallback() {
+        let dir = canonical_temp_dir("scope_nested");
+        write_file(&dir, "a.py", "class A:\n    def outer(self):\n        def inner():\n            return '命中'\n        return inner()\nprint('命中')\n");
+        write_file(&dir, "b.txt", "命中\n");
+        let args = ["--scope=function", "--examples=3", "命中", "b.txt", "a.py"];
+        let (code, out, err) = search(true, &args, &dir);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, concat!(
+            "命中\t3\n  a.py:4\n  a.py:6:print('命中')\n  b.txt:1:命中\n",
+            "==> a.py:3-4 <==\n  3:         def inner():\n> 4:             return '命中'\n"
+        ));
+        for args in [
+            ["--scope=class", "命中", "a.py"],
+            ["--scope=function", "-v", "命中"],
+            ["--scope=function", "--files", "a.py"],
+        ] {
+            assert_eq!(search(true, &args, &dir).0, 2);
+        }
+        let (code, out, _) = search(true, &["--scope=function", "absent", "a.py"], &dir);
+        assert_eq!((code, out.as_str()), (1, "absent\t0\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_scope_function_uses_slice_boundaries_and_respects_filters() {
+        let dir = canonical_temp_dir("scope_methods");
+        for (ext, decl) in [
+            ("ts", "  async run(n: number) {"),
+            ("js", "export const run = (n) => {"),
+            ("go", "func (t *T) Run(n int) {"),
+            ("cpp", "int T::run(int n) {"),
+            ("java", "  public int run(int n) {"),
+            ("cs", "  public int Run(int n) {"),
+            ("rs", "    pub(crate) async fn run(n: u32) {"),
+        ] {
+            let file = format!("sample.{ext}");
+            write_file(&dir, &file, &format!("// header\n{decl}\n  if (n) {{\n    return needle;\n  }}\n}}\n"));
+            let glob = format!("*.{ext}");
+            let (code, out, err) = search(true, &["--scope=function", "-i", "-g", &glob, "^ +RETURN NEEDLE", "."], &dir);
+            assert_eq!(code, 0, "{err}");
+            assert!(out.contains(&format!("==> {file}:2-6 <==")), "{out}");
+            assert!(out.contains("> 4:     return needle;"), "{out}");
+            assert_eq!(out.matches("==>").count(), 1);
+        }
+        write_file(&dir, "broken.rs", "fn incomplete() {\n  needle();\n");
+        let (_, out, _) = search(true, &["--scope=function", "needle", "broken.rs"], &dir);
+        assert_eq!(out, "needle\t1\n  broken.rs:2:  needle();\n");
+        let (_, out, _) = search_stdin(true, &["--scope=function", "needle", "-"], &dir, b"needle\n");
+        assert_eq!(out, "needle\t1\n  <stdin>:1:needle\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_scope_function_bounds_code_without_dangling_references() {
+        let dir = canonical_temp_dir("scope_budget");
+        let fill = "    // 界".repeat(80);
+        let body = format!("fn long() {{\n{}    needle();\n{}}}\n", "    first();\n".repeat(99), "    last();\n".repeat(60));
+        write_file(&dir, "long.rs", &body);
+        let (_, out, _) = search(true, &["--scope=function", "needle", "long.rs"], &dir);
+        assert!(out.contains("==> long.rs:1-162 <==\n  1: fn long() {"), "{out}");
+        assert!(out.contains("> 101:     needle();") && out.contains("…") && out.len() < 350);
+        let mut many = String::new();
+        for i in 0..10 {
+            many.push_str(&format!("fn f{i}() {{\n{}    needle();\n}}\n", (fill.clone() + "\n").repeat(8)));
+        }
+        write_file(&dir, "many.rs", &many);
+        let (_, out, _) = search(true, &["--scope=function", "--examples=10", "needle", "many.rs"], &dir);
+        assert!(out.starts_with("needle\t10\n") && !out.contains('�'));
+        let (_, blocks) = out.split_once("==>").unwrap();
+        assert!(blocks.len() + 3 <= 6144);
+        assert!(out.contains(":    needle();") && out.contains("> 10:     needle();"));
+        assert_eq!(out.matches("needle();").count(), 10);
+        let distant = format!("fn wide() {{\n  // left{}right\n}}\n", "界".repeat(200));
+        write_file(&dir, "wide.rs", &distant);
+        let (_, out, _) = search(true, &["--scope=function", "-e", "left", "-e", "right", "wide.rs"], &dir);
+        assert!(out.contains("left界") && out.contains("界right") && !out.contains('�'));
+        write_file(&dir, "large.rs", &format!("fn f() {{\n    needle();\n{}\n}}\n", " ".repeat(1024 * 1024)));
+        let (_, out, _) = search(true, &["--scope=function", "needle", "large.rs"], &dir);
+        assert_eq!(out, "needle\t1\n  large.rs:2:    needle();\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

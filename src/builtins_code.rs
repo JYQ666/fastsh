@@ -1538,6 +1538,11 @@ fn js_regex_end(bytes: &[u8], start: usize) -> Option<usize> {
 /// Braces inside strings and comments do not count. A block inside parentheses (a destructured
 /// parameter, a callback argument) is not the body of the declaration.
 fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
+    brace_span(ext, lines, start_idx).0
+}
+
+// The second value distinguishes a completed body from a prototype or EOF.
+fn brace_span(ext: &str, lines: &[&str], start_idx: usize) -> (usize, bool) {
     let js = matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs");
     let rust = ext == "rs";
     let go = ext == "go";
@@ -1651,7 +1656,7 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
                             .get(idx + 1)
                             .is_some_and(|next| next.trim_start().starts_with('{'))
                     {
-                        return idx + 1;
+                        return (idx + 1, false);
                     }
                 }
                 b'{' => {
@@ -1670,17 +1675,17 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
                     } else if saw_body || saw_inner {
                         depth -= 1;
                         if depth <= 0 && saw_body && parens <= 0 {
-                            return idx + 1;
+                            return (idx + 1, true);
                         }
                     }
                 }
-                b';' if depth == 0 && parens <= 0 => return idx + 1,
+                b';' if depth == 0 && parens <= 0 => return (idx + 1, false),
                 _ => {}
             }
             i += 1;
         }
     }
-    lines.len()
+    (lines.len(), false)
 }
 
 fn find_python_span_end(lines: &[&str], start_idx: usize) -> usize {
@@ -2079,6 +2084,51 @@ fn code_span(ext: &str, lines: &[&str], idx: usize) -> (usize, usize) {
         find_brace_span_end(ext, lines, idx)
     };
     (idx + 1, end)
+}
+
+/// A candidate function starting at idx, using the same extent rules as
+/// symbol slices. Unlike a slice, never extend an unclosed brace to EOF.
+pub(crate) fn function_end(ext: &str, lines: &[&str], idx: usize, budget: &mut usize) -> Option<usize> {
+    let line = lines[idx].trim();
+    if line.is_empty() {
+        return None;
+    }
+    let function = match ext {
+        "py" | "pyi" => {
+            line.starts_with("def ") || line.starts_with("async def ")
+        }
+        "rs" => strip_rust_visibility(line)
+            .split_whitespace()
+            .find(|w| !matches!(*w, "async" | "const" | "unsafe" | "extern" | "\"C\"")) == Some("fn"),
+        "go" => line.starts_with("func "),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+            // An expression-bodied arrow without a semicolon may eat the next function.
+            if line.split_once("=>").is_some_and(|(_, tail)| !tail.trim_start().starts_with('{')) {
+                return None;
+            }
+            let decl = line.strip_prefix("export ").unwrap_or(line);
+            let decl = decl.strip_prefix("default ").unwrap_or(decl);
+            let decl = decl.strip_prefix("async ").unwrap_or(decl);
+            decl.starts_with("function ")
+                || (["const ", "let ", "var "].iter().any(|kw| decl.starts_with(kw))
+                    && (decl.contains("=>") || decl.contains("function(") || decl.contains("function (")))
+                || member_decl_name(ext, lines, idx).is_some()
+        }
+        "c" | "cpp" | "cc" | "h" | "hpp" | "cs" | "java" => {
+            line.contains('(') && member_decl_name(ext, lines, idx).is_some()
+        }
+        _ => false,
+    };
+    if !function {
+        return None;
+    }
+    let (end, complete) = if matches!(ext, "py" | "pyi") {
+        (find_python_span_end(lines, idx), true)
+    } else {
+        brace_span(ext, lines, idx)
+    };
+    *budget = budget.saturating_sub(end - idx);
+    complete.then_some(end)
 }
 
 fn nested_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usize)> {

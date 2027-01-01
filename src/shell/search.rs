@@ -3702,6 +3702,7 @@ pub(super) fn search_cached_tree(
 }
 
 mod function_scope;
+pub(crate) use function_scope::ScopeCache;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Diversity {
@@ -3884,6 +3885,12 @@ fn run_rg_counts(
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
     let mut counts = PatternCounts::new(patterns.len(), examples, diversity);
+    let scope_cache = if (function_scope || diversity == Diversity::Function) && !ctx.stats.ephemeral {
+        let cache = workspace_cache::global();
+        cache.is_enabled().then_some(&cache.function_scopes)
+    } else {
+        None
+    };
     let all_lower = !patterns.iter().any(|p| p.chars().any(|c| c.is_uppercase()));
     let all_has_upper = patterns.iter().all(|p| p.chars().any(|c| c.is_uppercase()));
     let ac_ci = match case_mode {
@@ -4066,7 +4073,7 @@ fn run_rg_counts(
                             // The file crossed the scope limit. Count its buffered
                             // prefix exactly once before resuming streaming.
                             if group_functions {
-                                s.index().visit(false, &mut visit);
+                                s.index(None).visit(false, &mut visit);
                             }
                             source = None;
                         }
@@ -4097,7 +4104,7 @@ fn run_rg_counts(
                     Err(err) => Err(err),
                 };
                 if let Some(source) = source {
-                    let index = source.index();
+                    let index = source.index(scope_cache);
                     if group_functions {
                         index.visit(res.is_ok(), &mut visit);
                     }
@@ -7863,6 +7870,34 @@ mod tests {
         let (_, out, _) = search(true, &["--scope=function", "needle", "sample.py"], &dir);
         assert!(out.contains("==> sample.py:1-6 <=="), "{out}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_scope_cache_follows_same_size_rewrites_renames_and_recreation() {
+        let dir = canonical_temp_dir("scope_cache_edits");
+        let file = dir.join("sample.rs");
+        let a = "fn aaa() {\n    hit();\n}\n// note!\n";
+        let b = "// note!\nfn bbb() {\n    hit();\n}\n";
+        assert_eq!(a.len(), b.len());
+        fs::write(&file, a).unwrap();
+        let stamp = fs::metadata(&file).unwrap().modified().unwrap();
+        let preview = |name| {
+            let (code, out, err) = search(true, &["--diversity=function", "--scope=function", "hit", name], &dir);
+            assert_eq!(code, 0, "{err}");
+            out
+        };
+        assert!(preview("sample.rs").contains("==> sample.rs:1-3 <=="));
+        fs::write(&file, b).unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(stamp).unwrap();
+        let current = preview("sample.rs");
+        assert!(current.contains("==> sample.rs:2-4 <==") && !current.contains("aaa"), "{current}");
+        let moved = dir.join("sample.txt");
+        fs::rename(&file, &moved).unwrap();
+        assert_eq!(preview("sample.txt"), "hit\t1\n  sample.txt:3:    hit();\n");
+        assert_eq!(search(true, &["--scope=function", "hit", "sample.rs"], &dir).0, 2);
+        fs::write(&file, a).unwrap();
+        assert!(preview("sample.rs").contains("fn aaa()"));
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

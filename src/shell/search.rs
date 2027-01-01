@@ -1946,6 +1946,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("counts", None, Some("counts")),
     FlagSpec::usize_range("examples", None, Some("examples"), 1, 10),
     FlagSpec::str("scope", None, Some("scope")),
+    FlagSpec::str("diversity", None, Some("diversity")),
     FlagSpec::flag("files", None, Some("files")),
     FlagSpec::flag("quiet", Some('q'), Some("quiet")),
     FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
@@ -2845,8 +2846,15 @@ pub(super) fn run_search_sync(
         Some(_) => return Err((2, "rg: --scope expects function".into())),
         None => false,
     };
-    let per_pattern_counts = function_scope || parsed.has("counts");
-    let examples = parsed.last_usize("examples").unwrap_or(if function_scope { 2 } else { 0 });
+    let diversity = match parsed.last_str("diversity") {
+        Some("file") => Diversity::File,
+        Some("function") => Diversity::Function,
+        Some(_) => return Err((2, "rg: --diversity expects file or function".into())),
+        None => Diversity::Lines,
+    };
+    let sample = function_scope || diversity != Diversity::Lines;
+    let per_pattern_counts = sample || parsed.has("counts");
+    let examples = parsed.last_usize("examples").unwrap_or(if sample { 2 } else { 0 });
     if examples > 0 {
         if !per_pattern_counts {
             return Err((2, "rg: --examples requires --counts".into()));
@@ -3045,6 +3053,7 @@ pub(super) fn run_search_sync(
             &real_path_args,
             examples,
             function_scope,
+            diversity,
             &patterns,
             matcher_patterns,
             fixed_strings,
@@ -3694,24 +3703,58 @@ pub(super) fn search_cached_tree(
 
 mod function_scope;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Diversity {
+    Lines,
+    File,
+    Function,
+}
+
+impl Diversity {
+    // A file is scanned in line order by one worker. Earlier rounds always
+    // outrank later ones, so an evicted row can never improve a future rank.
+    fn rank(self, rows: &[Example], path: &str, function: u16) -> (u8, usize) {
+        if self == Self::Lines {
+            return (0, 0);
+        }
+        let same_file = rows.iter().filter(|r| r.path == path);
+        if self == Self::File {
+            return (0, same_file.count());
+        }
+        // Take one representative per function, then unscoped lines, then
+        // repeated hits. Within each tier rotate files in display-path order.
+        let tier = if function == 0 {
+            1
+        } else if same_file.clone().any(|r| r.function == function) {
+            2
+        } else {
+            0
+        };
+        (tier, same_file.filter(|r| r.rank.0 == tier).count())
+    }
+}
+
 struct Example {
     path: String,
     number: usize,
     text: String,
     scope: Option<Arc<function_scope::Snippet>>,
+    function: u16,
+    rank: (u8, usize),
 }
 
 struct PatternCounts {
     totals: Vec<usize>,
-    // Each worker keeps only its first N (display path, line number, preview)
-    // examples per pattern. Merging those lists is independent of walk order.
+    // Each worker keeps only the best N examples per pattern.
+    diversity: Diversity,
     examples: Vec<Vec<Example>>,
     limit: usize,
 }
 
 impl PatternCounts {
-    fn new(patterns: usize, limit: usize) -> Self {
+    fn new(patterns: usize, limit: usize, diversity: Diversity) -> Self {
         Self {
+            diversity,
             totals: vec![0; patterns],
             examples: if limit == 0 { Vec::new() } else { (0..patterns).map(|_| Vec::new()).collect() },
             limit,
@@ -3724,13 +3767,28 @@ impl PatternCounts {
         path: &str,
         number: usize,
         line: &[u8],
+        source: Option<&function_scope::Index<'_>>,
         match_start: impl FnOnce() -> usize,
     ) {
         self.totals[id] += 1;
         let Some(rows) = self.examples.get_mut(id) else { return };
         if rows.len() == self.limit {
             let last = &rows[self.limit - 1];
-            if (path, number) >= (last.path.as_str(), last.number) {
+            if last.rank == (0, 0) && (path, number) >= (last.path.as_str(), last.number) {
+                return;
+            }
+        }
+        // Overlapping operands may revisit a file. Preserve counts but don't
+        // spend two diversity slots on the identical location.
+        if self.diversity != Diversity::Lines && rows.iter().any(|r| r.number == number && r.path == path) {
+            return;
+        }
+        let function = source.map_or(0, |s| s.owner(number));
+        let rank = self.diversity.rank(rows, path, function);
+        let key = (rank, path, number);
+        if rows.len() == self.limit {
+            let last = &rows[self.limit - 1];
+            if key >= (last.rank, last.path.as_str(), last.number) {
                 return;
             }
             rows.pop();
@@ -3756,8 +3814,8 @@ impl PatternCounts {
             let right = if end < line.len() { "…" } else { "" };
             format!("{left}{}{right}", String::from_utf8_lossy(&line[start..end]))
         };
-        let at = rows.partition_point(|r| (r.path.as_str(), r.number) <= (path, number));
-        rows.insert(at, Example { path: path.to_owned(), number, text: preview, scope: None });
+        let at = rows.partition_point(|r| (r.rank, r.path.as_str(), r.number) <= key);
+        rows.insert(at, Example { path: path.to_owned(), number, text: preview, scope: None, function, rank });
     }
 
     fn merge(&mut self, other: Self) {
@@ -3767,8 +3825,11 @@ impl PatternCounts {
         for (rows, more) in self.examples.iter_mut().zip(other.examples) {
             rows.extend(more);
             rows.sort_unstable_by(|a, b| {
-                (&a.path, a.number, &a.text).cmp(&(&b.path, b.number, &b.text))
+                (a.rank, &a.path, a.number, &a.text).cmp(&(b.rank, &b.path, b.number, &b.text))
             });
+            if self.diversity != Diversity::Lines {
+                rows.dedup_by(|a, b| a.number == b.number && a.path == b.path);
+            }
             rows.truncate(self.limit);
         }
     }
@@ -3801,6 +3862,7 @@ fn run_rg_counts(
     operands: &[String],
     examples: usize,
     function_scope: bool,
+    diversity: Diversity,
     patterns: &[String],
     matcher_patterns: &[String],
     fixed_strings: bool,
@@ -3821,7 +3883,7 @@ fn run_rg_counts(
     stdin: Option<&mut ShellPipeReader>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
-    let mut counts = PatternCounts::new(patterns.len(), examples);
+    let mut counts = PatternCounts::new(patterns.len(), examples, diversity);
     let all_lower = !patterns.iter().any(|p| p.chars().any(|c| c.is_uppercase()));
     let all_has_upper = patterns.iter().all(|p| p.chars().any(|c| c.is_uppercase()));
     let ac_ci = match case_mode {
@@ -3880,7 +3942,8 @@ fn run_rg_counts(
         Vec::new()
     };
 
-    let count_line = |raw_line: &[u8], acc: &mut PatternCounts, seen: &mut [bool], path: &str, number: usize| {
+    let count_line = |raw_line: &[u8], acc: &mut PatternCounts, seen: &mut [bool], path: &str,
+                      number: usize, source: Option<&function_scope::Index<'_>>| {
         let line = trim_crlf_bytes(raw_line);
         if let Some(ref automaton) = ac {
             seen.fill(false);
@@ -3888,13 +3951,13 @@ fn run_rg_counts(
                 let pid = m.pattern().as_usize();
                 if !seen[pid] {
                     seen[pid] = true;
-                    acc.record(pid, path, number, line, || m.start());
+                    acc.record(pid, path, number, line, source, || m.start());
                 }
             }
         } else {
             for (idx, rm) in matchers.iter().enumerate() {
                 if rm.is_match(line).unwrap_or(false) {
-                    acc.record(idx, path, number, line, || {
+                    acc.record(idx, path, number, line, source, || {
                         rm.find(line).ok().flatten().map_or(0, |m| m.start())
                     });
                 }
@@ -3915,7 +3978,7 @@ fn run_rg_counts(
                 text_mode,
                 |line| {
                     number += 1;
-                    count_line(line, &mut counts, &mut seen, "<stdin>", number);
+                    count_line(line, &mut counts, &mut seen, "<stdin>", number, None);
                 },
             )
             .map_err(|e| (2, format!("rg: {e}")))?;
@@ -3968,7 +4031,7 @@ fn run_rg_counts(
             true,
             Some(&trigram_query),
             || CountsWorkerState {
-                local: PatternCounts::new(n_pats, examples),
+                local: PatternCounts::new(n_pats, examples, diversity),
                 seen: vec![false; n_pats],
                 local_errs: Vec::new(),
             },
@@ -3982,18 +4045,33 @@ fn run_rg_counts(
                 };
                 let display = prefixes.as_ref().and_then(|p| p.display(entry.abs_path, entry.multi_root_depth));
                 let path = display.as_deref().unwrap_or(&entry.rel_path);
-                let mut source = if function_scope {
+                let group_functions = diversity == Diversity::Function;
+                let mut source = if function_scope || group_functions {
                     function_scope::Source::new(entry.abs_path)
                 } else {
                     None
                 };
                 let mut number = 0;
+                let mut visit = |line: &[u8], n, index: Option<&function_scope::Index<'_>>| {
+                    count_line(line, &mut ws.local, &mut ws.seen, path, n, index);
+                };
                 let on_line = |line: &[u8]| {
                     number += 1;
-                    if source.as_mut().is_some_and(|s| !s.push(number, line)) {
-                        source = None;
+                    if let Some(s) = source.as_mut() {
+                        if s.push(number, line) {
+                            if group_functions {
+                                return;
+                            }
+                        } else {
+                            // The file crossed the scope limit. Count its buffered
+                            // prefix exactly once before resuming streaming.
+                            if group_functions {
+                                s.index().visit(false, &mut visit);
+                            }
+                            source = None;
+                        }
                     }
-                    count_line(line, &mut ws.local, &mut ws.seen, path, number);
+                    visit(line, number, None);
                 };
                 let res = match bytes_res {
                     Ok(SearchReadResult::SkipBinary) => Ok(()),
@@ -4018,11 +4096,18 @@ fn run_rg_counts(
                     }),
                     Err(err) => Err(err),
                 };
+                if let Some(source) = source {
+                    let index = source.index();
+                    if group_functions {
+                        index.visit(res.is_ok(), &mut visit);
+                    }
+                    if function_scope && res.is_ok() {
+                        index.attach(path, &mut ws.local.examples);
+                    }
+                }
                 if let Err(err) = res {
                     ws.local_errs
                         .push(format!("rg: {}: {err}\n", entry.rel_path));
-                } else if let Some(source) = source {
-                    source.attach(path, &mut ws.local.examples);
                 }
             },
             |mut ws| {
@@ -7781,6 +7866,84 @@ mod tests {
     }
 
     #[test]
+    fn rg_diversity_file_round_robins_per_pattern_and_keeps_defaults() {
+        let dir = canonical_temp_dir("diverse_files");
+        write_file(&dir, "a.txt", "hit one\nhit two\nhit three\nhit four\n");
+        write_file(&dir, "b.txt", "hit two\nhit one\n");
+        write_file(&dir, "c.txt", "hit two\n");
+        let args = ["--diversity", "file", "--examples=4", "-F", "-e", "hit", "-e", "two", "c.txt", "b.txt", "a.txt"];
+        let (code, out, err) = search(true, &args, &dir);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, concat!(
+            "hit\t7\n  a.txt:1:hit one\n  b.txt:1:hit two\n  c.txt:1:hit two\n  a.txt:2:hit two\n",
+            "two\t3\n  a.txt:2:hit two\n  b.txt:1:hit two\n  c.txt:1:hit two\n"
+        ));
+        let (_, out, _) = search(true, &["--counts", "--examples=2", "hit", "a.txt", "b.txt"], &dir);
+        assert_eq!(out, "hit\t6\n  a.txt:1:hit one\n  a.txt:2:hit two\n");
+        let (_, out, _) = search(true, &["--diversity=function", "hit", "a.txt", "b.txt"], &dir);
+        assert_eq!(out, "hit\t6\n  a.txt:1:hit one\n  b.txt:1:hit two\n");
+        assert_eq!(search(true, &["--diversity=invalid", "hit", "a.txt"], &dir).0, 2);
+        assert_eq!(search(true, &["--diversity=file", "-l", "hit", "a.txt"], &dir).0, 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_diversity_function_reaches_past_hot_functions_and_shares_previews() {
+        let dir = canonical_temp_dir("diverse_scopes");
+        let hot = "    hit();\n".repeat(1000);
+        write_file(&dir, "a.rs", &format!("fn a() {{\n{hot}}}\nfn b() {{ hit(); }}\n"));
+        write_file(&dir, "b.rs", "fn a() { hit(); }\nfn b() { hit(); }\n");
+        let args = ["--scope=function", "--diversity=function", "--examples=4", "-F", "-e", "hit", "-e", "hit()", "b.rs", "a.rs"];
+        let (code, out, err) = search(true, &args, &dir);
+        assert_eq!(code, 0, "{err}");
+        let locations = "\t1003\n  a.rs:2\n  b.rs:1\n  a.rs:1003\n  b.rs:2\n";
+        assert!(out.starts_with(&format!("hit{locations}hit(){locations}")), "{out}");
+        assert_eq!(out.matches("==>").count(), 4);
+        let (_, out, _) = search(true, &["--diversity=function", "--examples=3", "-i", "HIT", "a.rs"], &dir);
+        assert_eq!(out, "HIT\t1001\n  a.rs:2:    hit();\n  a.rs:1003:fn b() { hit(); }\n  a.rs:3:    hit();\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_diversity_keeps_nested_owners_and_stream_fallback_counts() {
+        let dir = canonical_temp_dir("diversity_fallback");
+        write_file(&dir, "a.py", "hit()\r\ndef outer():\r\n    hit()\r\n    def inner():\r\n        hit()\r\n    hit()\r\ndef last():\r\n    hit()\r\n");
+        let args = ["--diversity=function", "--examples=4", "hit", "a.py"];
+        let (code, out, _) = search(true, &args, &dir);
+        assert_eq!(code, 0);
+        assert_eq!(out, "hit\t5\n  a.py:3:    hit()\n  a.py:5:        hit()\n  a.py:8:    hit()\n  a.py:1:hit()\n");
+
+        for body in ["\n".repeat(32_768), "x".repeat(1024 * 1024)] {
+            write_file(&dir, "large.rs", &format!("hit1\n{body}\nhit2\nhit3\n"));
+            let (_, out, _) = search(true, &["--diversity=function", "--examples=3", "hit", "large.rs"], &dir);
+            assert!(out.starts_with("hit\t3\n  large.rs:1:hit1\n"), "{out}");
+            assert!(out.contains(":hit2\n") && out.contains(":hit3\n"));
+        }
+        let (_, out, _) = search_stdin(true, &["--diversity=function", "hit", "-"], &dir, b"hit1\nhit2\nhit3\n");
+        assert_eq!(out, "hit\t3\n  <stdin>:1:hit1\n  <stdin>:2:hit2\n");
+        let (code, out, _) = search(true, &["--diversity=function", "absent", "a.py"], &dir);
+        assert_eq!((code, out.as_str()), (1, "absent\t0\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_diversity_merge_is_stable_with_overlapping_roots() {
+        for mode in [Diversity::File, Diversity::Function] {
+            for paths in [["z", "b", "a", "a"], ["a", "b", "a", "z"]] {
+                let mut all = PatternCounts::new(1, 5, mode);
+                for path in paths {
+                    let mut worker = PatternCounts::new(1, 5, mode);
+                    for n in 1..=10 {
+                        worker.record(0, path, n, b"x", None, || 0);
+                    }
+                    all.merge(worker);
+                }
+                assert_eq!(all.render(&["x".into()]), "x\t40\n  a:1:x\n  b:1:x\n  z:1:x\n  a:2:x\n  b:2:x\n");
+            }
+        }
+    }
+
+    #[test]
     fn rg_scope_function_bounds_code_without_dangling_references() {
         let dir = canonical_temp_dir("scope_budget");
         let fill = "    // 界".repeat(80);
@@ -7812,13 +7975,13 @@ mod tests {
 
     #[test]
     fn rg_counts_examples_merge_by_path_and_numeric_line_not_worker_order() {
-        let mut counts = PatternCounts::new(1, 2);
-        let mut other = PatternCounts::new(1, 2);
+        let mut counts = PatternCounts::new(1, 2, Diversity::Lines);
+        let mut other = PatternCounts::new(1, 2, Diversity::Lines);
         for (path, n) in [("z", 1), ("a", 10), ("a", 11)] {
-            counts.record(0, path, n, b"x", || 0);
+            counts.record(0, path, n, b"x", None, || 0);
         }
         for n in [2, 9, 12] {
-            other.record(0, "a", n, b"x", || 0);
+            other.record(0, "a", n, b"x", None, || 0);
         }
         counts.merge(other);
         assert_eq!(counts.render(&["x".into()]), "x\t6\n  a:2:x\n  a:9:x\n");

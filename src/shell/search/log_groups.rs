@@ -3,9 +3,10 @@ use super::{for_each_decoded_line, parse_civil_time, EncodingMode};
 use crate::output::floor_char_boundary;
 use grep_matcher::Matcher;
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write;
 use std::io::{self, Read};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const MAX_KEYS: usize = 4096;
@@ -56,6 +57,10 @@ fn message(line: &[u8]) -> &[u8] {
     &body[1..]
 }
 
+const HEAD: usize = 160;
+const TAIL: usize = 80;
+const GUARD: usize = 4;
+
 fn preview(text: &[u8]) -> String {
     let content = String::from_utf8_lossy(text);
     let mut out = String::new();
@@ -68,10 +73,10 @@ fn preview(text: &[u8]) -> String {
             }
         }
     };
-    if content.len() > 240 {
-        append(&content[..floor_char_boundary(&content, 160)]);
+    if content.len() > HEAD + TAIL {
+        append(&content[..floor_char_boundary(&content, HEAD)]);
         append("…");
-        append(&content[floor_char_boundary(&content, content.len() - 80)..]);
+        append(&content[floor_char_boundary(&content, content.len() - TAIL)..]);
     } else {
         append(&content);
     }
@@ -95,23 +100,87 @@ impl Hits {
     }
 }
 
+type Row = (usize, Rc<Vec<u8>>);
+
+#[derive(Default)]
+struct Neighbors {
+    before: usize,
+    after: usize,
+    recent: VecDeque<Row>,
+    latest: usize,
+    // At most two windows per tracked key, indexed by the hit line.
+    windows: HashMap<usize, Vec<Row>>,
+}
+
+impl Neighbors {
+    fn capture(&mut self, n: usize, previous: Option<usize>) {
+        let mut window = previous
+            .and_then(|old| self.windows.remove(&old))
+            .unwrap_or_default();
+        window.clear();
+        window.extend(self.recent.iter().cloned());
+        self.windows.insert(n, window);
+        self.latest = n;
+    }
+
+    fn finish_line(&mut self, n: usize, body: &[u8]) {
+        // Reuse history storage on nonmatches. Share overlapping rows and
+        // defer escaping until we know which groups made the cut.
+        let pending = self.after > 0 && n - self.latest <= self.after;
+        if !pending && self.before == 0 {
+            return;
+        }
+        let mut data: Rc<Vec<u8>> = if self.before > 0 && self.recent.len() == self.before {
+            self.recent.pop_front().unwrap().1
+        } else {
+            Rc::default()
+        };
+        let buf = Rc::make_mut(&mut data);
+        buf.clear();
+        // Preserve complete UTF-8 characters around both preview cuts.
+        if body.len() > HEAD + TAIL + 2 * GUARD {
+            buf.extend_from_slice(&body[..HEAD + GUARD]);
+            buf.extend_from_slice(&body[body.len() - TAIL - GUARD..]);
+        } else {
+            buf.extend_from_slice(body);
+        }
+        if pending {
+            for hit in n.saturating_sub(self.after)..n {
+                if let Some(window) = self.windows.get_mut(&hit) {
+                    window.push((n, Rc::clone(&data)));
+                }
+            }
+        }
+        if self.before > 0 {
+            self.recent.push_back((n, data));
+        }
+    }
+}
+
 #[derive(Default)]
 struct Groups {
     keys: HashMap<Vec<u8>, Hits>,
     bytes: usize,
     total: usize,
     overflow: Hits,
+    neighbors: Option<Neighbors>,
 }
 
 impl Groups {
     fn add(&mut self, n: usize, key: &[u8]) {
         self.total += 1;
         if let Some(row) = self.keys.get_mut(key) {
+            if let Some(ctx) = &mut self.neighbors {
+                ctx.capture(n, (row.count > 1).then_some(row.last));
+            }
             row.add(n);
         } else if self.keys.len() >= MAX_KEYS || key.len() > MAX_BYTES - self.bytes {
             // Never evict a key: every reported frequency remains exact.
             self.overflow.add(n);
         } else {
+            if let Some(ctx) = &mut self.neighbors {
+                ctx.capture(n, None);
+            }
             self.bytes += key.len();
             self.keys.insert(
                 key.to_vec(),
@@ -140,6 +209,7 @@ impl Groups {
             );
         }
         // With few slots, keep a late singleton and a frequent cause visible.
+        let mut context = BTreeMap::new();
         let mut iter = rows.into_iter();
         for i in 0..limit {
             let next = if i % 2 == 0 {
@@ -153,6 +223,21 @@ impl Groups {
                 let _ = write!(out, " last L{}", g.last);
             }
             let _ = writeln!(out, " {}", preview(&text));
+            if let Some(ctx) = &self.neighbors {
+                for hit in [g.first, g.last] {
+                    // A summary already accounts for this line, even when a
+                    // different selected group includes it as a neighbor.
+                    context.insert(hit, None);
+                    for (line, text) in &ctx.windows[&hit] {
+                        context.entry(*line).or_insert(Some(text));
+                    }
+                }
+            }
+        }
+        for (line, text) in context {
+            if let Some(text) = text {
+                let _ = writeln!(out, "L{line}- {}", preview(text));
+            }
         }
         out
     }
@@ -179,9 +264,17 @@ pub(super) fn run(
     text_mode: bool,
     keep_cr: bool,
     limit: usize,
+    context: (usize, usize),
     abort: &AtomicBool,
 ) -> Result<(i32, String, String), (i32, String)> {
-    let mut groups = Groups::default();
+    let mut groups = Groups {
+        neighbors: (context != (0, 0)).then(|| Neighbors {
+            before: context.0,
+            after: context.1,
+            ..Neighbors::default()
+        }),
+        ..Groups::default()
+    };
     let mut n = 0;
     for_each_decoded_line(Checked(input, abort), mode, fallback, text_mode, |line| {
         n += 1;
@@ -192,6 +285,9 @@ pub(super) fn run(
             .expect("RegexMatcher is infallible")
         {
             groups.add(n, message(body));
+        }
+        if let Some(ctx) = &mut groups.neighbors {
+            ctx.finish_line(n, body);
         }
     })
     .map_err(|e| (2, format!("rg: {label}: {e}")))?;
@@ -275,6 +371,31 @@ mod tests {
     }
 
     #[test]
+    fn log_groups_bound_history_and_preserve_preview_edges() {
+        let mut groups = Groups {
+            neighbors: Some(Neighbors {
+                before: 5,
+                after: 5,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        for n in 1..=1000 {
+            groups.add(n, b"hit");
+            groups.neighbors.as_mut().unwrap().finish_line(n, b"hit");
+        }
+        groups.add(1001, &vec![0; MAX_BYTES + 1]);
+        let ctx = groups.neighbors.as_mut().unwrap();
+        assert_eq!(ctx.windows.len(), 2);
+        assert_eq!(ctx.recent.len(), 5);
+        let body = format!("start{}\\end\x1b", "界🙂".repeat(500));
+        ctx.finish_line(1001, body.as_bytes());
+        let data = &ctx.windows[&1000].last().unwrap().1;
+        assert!(data.len() <= 248);
+        assert_eq!(preview(data), preview(body.as_bytes()));
+    }
+
+    #[test]
     fn log_groups_do_not_publish_partial_results_on_abort() {
         let matcher = grep_regex::RegexMatcher::new("X").unwrap();
         let mut data = &b"X\nX\n"[..];
@@ -287,6 +408,7 @@ mod tests {
             false,
             false,
             1,
+            (1, 1),
             &AtomicBool::new(true),
         )
         .unwrap();

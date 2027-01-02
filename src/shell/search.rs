@@ -2826,8 +2826,9 @@ pub(super) fn run_search_sync(
     if log_limit.is_some() && parsed.occurrences().any(|(flag, _)| !matches!(flag,
         "log_groups" | "ignore_case" | "case_sensitive" | "smart_case" | "fixed_strings"
         | "word_regexp" | "line_regexp" | "regexp" | "encoding" | "text" | "line_number"
+        | "context" | "before_context" | "after_context"
     )) {
-        return Err((2, "rg: --log-groups accepts only pattern, case, encoding and text flags".into()));
+        return Err((2, "rg: --log-groups accepts only pattern, case, encoding, context and text flags".into()));
     }
     let fixed_strings = parsed.has("fixed_strings");
     // GNU `grep` defaults to POSIX basic regex syntax (`-G`); `-E`, `-F`,
@@ -2890,6 +2891,9 @@ pub(super) fn run_search_sync(
     let both = parsed.last_usize("context").unwrap_or(0);
     let before_ctx = parsed.last_usize("before_context").unwrap_or(both);
     let after_ctx = parsed.last_usize("after_context").unwrap_or(both);
+    if log_limit.is_some() && before_ctx.max(after_ctx) > 5 {
+        return Err((2, "rg: --log-groups context is limited to 5 lines per side".into()));
+    }
     let mut globs: Vec<String> = parsed
         .strs("glob")
         .into_iter()
@@ -3110,7 +3114,7 @@ pub(super) fn run_search_sync(
     if let Some(limit) = log_limit {
         let keep_cr = matcher_patterns.iter().any(|p| pattern_mentions_cr(p, fixed_strings));
         let scan = |reader: &mut dyn Read, label: &str| {
-            log_groups::run(reader, label, &matcher, encoding_mode, fallback_enc, text_mode, keep_cr, limit, &stats.abort_flag)
+            log_groups::run(reader, label, &matcher, encoding_mode, fallback_enc, text_mode, keep_cr, limit, (before_ctx, after_ctx), &stats.abort_flag)
         };
         if let Some(path) = roots.first() {
             if !path.is_file() {
@@ -7609,11 +7613,48 @@ mod tests {
             &["--log-groups=2", "ERROR", "."],
             &["--log-groups=2", "ERROR", "data.log", "data.log"],
             &["--log-groups=2", "ERROR", "-", "data.log"],
-            &["--log-groups=2", "-C1", "ERROR", "data.log"],
+            &["--log-groups=2", "-C6", "ERROR", "data.log"],
             &["--log-groups=2", "--counts", "ERROR", "data.log"],
             &["--log-groups=2", "-U", "ERROR", "data.log"],
         ] {
             assert_eq!(search(true, args, &dir).0, 2, "{args:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_log_groups_merge_only_selected_endpoint_neighbors() {
+        let dir = canonical_temp_dir("log_group_windows");
+        let input = "起点\r\nERROR A\r\nretry\r\nold\r\nERROR A\r\nold\r\ncheckpoint\r\nERROR A\r\nshared\r\nERROR B\r\nrecovered".as_bytes();
+        let query = |opts: &[&str]| {
+            let mut args = vec!["--log-groups=2"];
+            args.extend_from_slice(opts);
+            args.push("ERROR");
+            let (code, out, err) = search_stdin(true, &args, &dir, input);
+            assert_eq!(code, 0, "{err}");
+            out
+        };
+        let summary = query(&[]);
+        assert!(summary.ends_with("1x L10 ERROR B\n3x L2 last L8 ERROR A\n"));
+        assert_eq!(query(&["-C0"]), summary);
+        assert_eq!(query(&["-C1"]), format!("{summary}L1- 起点\nL3- retry\nL7- checkpoint\nL9- shared\nL11- recovered\n"));
+        assert_eq!(query(&["-B0", "-C1"]), format!("{summary}L3- retry\nL9- shared\nL11- recovered\n"));
+        assert_eq!(query(&["-C1", "-A0"]), format!("{summary}L1- 起点\nL7- checkpoint\nL9- shared\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_log_groups_handle_adjacent_hits_at_input_edges() {
+        let dir = canonical_temp_dir("log_group_edges");
+        let input = b"ERROR A\nERROR B\nERROR A";
+        for (limit, expected) in [
+            ("1", "1x L2 ERROR B\nL1- ERROR A\nL3- ERROR A\n"),
+            ("2", "1x L2 ERROR B\n2x L1 last L3 ERROR A\n"),
+        ] {
+            let args = ["--log-groups", limit, "--context=5", "ERROR"];
+            let (code, out, err) = search_stdin(true, &args, &dir, input);
+            assert_eq!(code, 0, "{err}");
+            assert!(out.ends_with(expected), "{out}");
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

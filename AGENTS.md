@@ -21,6 +21,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 - **Two-step `fetch`:** `fetch <url>` (returns full body when it already fits; otherwise `L...` structural map with 1-hour cache + `ETag` `304`), then `--query`, `--section` (incl. `text/plain` READMEs), `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache). Use `fetch` for plain HTTP GETs (keep `curl` for POST, custom headers, auth, or binary downloads).
 - **Fallback, quoting & GUI apps:** A script the evaluator cannot run goes whole to Git Bash, PowerShell or cmd before its first command (never under `--root`, where it is refused). If `fastsh` still returns `shell parse error` or `unsupported flag`, use the native shell or bypass built-ins via `FASTSH_NO_BUILTIN=awk,jq` (ignored under `--root`). Use POSIX single quotes (`'...'`) to pass raw literal arguments (`'C:\dir path\'`, `'func\('`) byte-exact to external Windows binaries. Because `run` reaps Job Object children on exit, launch persistent desktop GUI apps via native `Start-Process`.
 - For counts plus a few locations per pattern in one walk, use `rg --counts --examples 2 -F -e name1 -e name2 src`.
+- For counts and merged nearby lines, use `rg --counts --examples 2 -C 1 -e ERROR -e timeout @1` with the actual spill handle. Each side accepts 0–5 lines.
 
 ---
 

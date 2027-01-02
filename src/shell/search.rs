@@ -2847,9 +2847,9 @@ pub(super) fn run_search_sync(
         }
         if multiline || [
             "files", "files_with_matches", "count", "quiet", "only_matching", "invert_match",
-            "max_count", "max_columns", "context", "before_context", "after_context", "replace",
+            "max_count", "max_columns", "replace",
         ].iter().any(|flag| parsed.has(flag)) {
-            return Err((2, "rg: --counts --examples cannot be combined with other output modes, context, -v or -U".into()));
+            return Err((2, "rg: --counts --examples cannot be combined with other output modes, -v or -U".into()));
         }
     }
     let files_mode = parsed.has("files");
@@ -3030,6 +3030,9 @@ pub(super) fn run_search_sync(
     };
 
     if per_pattern_counts {
+        if examples > 0 && (before_ctx > 5 || after_ctx > 5) {
+            return Err((2, "rg: --counts --examples accepts up to 5 context lines per side".into()));
+        }
         if examples > 0 && stdin_operand && !path_args.is_empty() {
             return Err((2, "rg: --counts --examples accepts either stdin or files, not both".into()));
         }
@@ -3038,6 +3041,7 @@ pub(super) fn run_search_sync(
             &roots,
             &real_path_args,
             examples,
+            if examples > 0 { (before_ctx, after_ctx) } else { (0, 0) },
             &patterns,
             matcher_patterns,
             fixed_strings,
@@ -3685,21 +3689,37 @@ pub(super) fn search_cached_tree(
     Ok((code, out, err_out))
 }
 
+mod example_context;
+
+struct Example {
+    window: Option<Arc<example_context::Window>>,
+    path: String,
+    number: usize,
+    text: String,
+}
+
 struct PatternCounts {
+    context: Option<example_context::Context>,
     totals: Vec<usize>,
     // Each worker keeps only its first N (display path, line number, preview)
     // tuples per pattern. Merging those lists is independent of walk order.
-    examples: Vec<Vec<(String, usize, String)>>,
+    examples: Vec<Vec<Example>>,
     limit: usize,
 }
 
 impl PatternCounts {
     fn new(patterns: usize, limit: usize) -> Self {
         Self {
+            context: None,
             totals: vec![0; patterns],
-            examples: if limit == 0 { Vec::new() } else { vec![Vec::new(); patterns] },
+            examples: if limit == 0 { Vec::new() } else { (0..patterns).map(|_| Vec::new()).collect() },
             limit,
         }
+    }
+
+    fn with_context(mut self, size: (usize, usize)) -> Self {
+        self.context = example_context::Context::new(size);
+        self
     }
 
     fn record(
@@ -3714,7 +3734,7 @@ impl PatternCounts {
         let Some(rows) = self.examples.get_mut(id) else { return };
         if rows.len() == self.limit {
             let last = &rows[self.limit - 1];
-            if (path, number) >= (last.0.as_str(), last.1) {
+            if (path, number) >= (last.path.as_str(), last.number) {
                 return;
             }
             rows.pop();
@@ -3740,8 +3760,9 @@ impl PatternCounts {
             let right = if end < line.len() { "…" } else { "" };
             format!("{left}{}{right}", String::from_utf8_lossy(&line[start..end]))
         };
-        let at = rows.partition_point(|(p, n, _)| (p.as_str(), *n) <= (path, number));
-        rows.insert(at, (path.to_owned(), number, preview));
+        let at = rows.partition_point(|r| (r.path.as_str(), r.number) <= (path, number));
+        let window = self.context.as_mut().map(example_context::Context::capture);
+        rows.insert(at, Example { window, path: path.to_owned(), number, text: preview });
     }
 
     fn merge(&mut self, other: Self) {
@@ -3750,18 +3771,23 @@ impl PatternCounts {
         }
         for (rows, more) in self.examples.iter_mut().zip(other.examples) {
             rows.extend(more);
-            rows.sort_unstable();
+            rows.sort_unstable_by(|a, b| {
+                (&a.path, a.number, &a.text).cmp(&(&b.path, b.number, &b.text))
+            });
             rows.truncate(self.limit);
         }
     }
 
     fn render(&self, patterns: &[String]) -> String {
+        if self.context.is_some() {
+            return example_context::render(patterns, &self.totals, &self.examples);
+        }
         let mut out = String::new();
         for (id, (pattern, total)) in patterns.iter().zip(&self.totals).enumerate() {
             let _ = writeln!(out, "{pattern}\t{total}");
             if let Some(rows) = self.examples.get(id) {
-                for (path, number, text) in rows {
-                    let _ = writeln!(out, "  {path}:{number}:{text}");
+                for row in rows {
+                    let _ = writeln!(out, "  {}:{}:{}", row.path, row.number, row.text);
                 }
             }
         }
@@ -3775,6 +3801,7 @@ fn run_rg_counts(
     roots: &[PathBuf],
     operands: &[String],
     examples: usize,
+    context: (usize, usize),
     patterns: &[String],
     matcher_patterns: &[String],
     fixed_strings: bool,
@@ -3795,7 +3822,7 @@ fn run_rg_counts(
     stdin: Option<&mut ShellPipeReader>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
-    let mut counts = PatternCounts::new(patterns.len(), examples);
+    let mut counts = PatternCounts::new(patterns.len(), examples).with_context(context);
     let all_lower = !patterns.iter().any(|p| p.chars().any(|c| c.is_uppercase()));
     let all_has_upper = patterns.iter().all(|p| p.chars().any(|c| c.is_uppercase()));
     let ac_ci = match case_mode {
@@ -3856,6 +3883,9 @@ fn run_rg_counts(
 
     let count_line = |raw_line: &[u8], acc: &mut PatternCounts, seen: &mut [bool], path: &str, number: usize| {
         let line = trim_crlf_bytes(raw_line);
+        if let Some(c) = &mut acc.context {
+            c.begin(number, line);
+        }
         if let Some(ref automaton) = ac {
             seen.fill(false);
             for m in automaton.find_overlapping_iter(line) {
@@ -3873,6 +3903,9 @@ fn run_rg_counts(
                     });
                 }
             }
+        }
+        if let Some(c) = &mut acc.context {
+            c.finish(line);
         }
     };
 
@@ -3942,7 +3975,7 @@ fn run_rg_counts(
             true,
             Some(&trigram_query),
             || CountsWorkerState {
-                local: PatternCounts::new(n_pats, examples),
+                local: PatternCounts::new(n_pats, examples).with_context(context),
                 seen: vec![false; n_pats],
                 local_errs: Vec::new(),
             },
@@ -3955,7 +3988,15 @@ fn run_rg_counts(
                     Ok(SearchReadResult::StreamFromDisk)
                 };
                 let display = prefixes.as_ref().and_then(|p| p.display(entry.abs_path, entry.multi_root_depth));
-                let path = display.as_deref().unwrap_or(&entry.rel_path);
+                // Preserve a single explicit handle as the heading. Resolution
+                // (including precedence of a local file named @1) is unchanged.
+                let path = if ws.local.context.is_some() && operands.len() == 1
+                    && operands[0].starts_with('@') && roots[0] == entry.abs_path
+                {
+                    &operands[0]
+                } else {
+                    display.as_deref().unwrap_or(&entry.rel_path)
+                };
                 let mut number = 0;
                 let on_line = |line: &[u8]| {
                     number += 1;
@@ -7646,6 +7687,54 @@ mod tests {
             assert_eq!(String::from_utf8(ran.unwrap().stdout).unwrap(), stdout, "{expr}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_counts_examples_context_merges_neighbors_and_keeps_exact_totals() {
+        let dir = canonical_temp_dir("counts_context");
+        let args = [
+            "--counts", "--examples", "2", "-C1", "-F",
+            "-e", "err", "-e", "timeout", "-e", "none",
+        ];
+        let input = b"start\r\nerr timeout err\r\ntimeout\r\nerr\r\n\r\nskip\r\nerr\r\n";
+        let (code, out, err) = search_stdin(true, &args, &dir, input);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, concat!(
+            "err\t3\tL2 L4\ntimeout\t2\tL2 L3\nnone\t0\n<stdin>\n",
+            "1-start\n2:err timeout err\n3:timeout\n4:err\n5-\n"
+        ));
+        let args = ["--counts", "--examples=2", "-B0", "-C2", "-A1", "-i", "^err"];
+        let (_, out, _) = search_stdin(true, &args, &dir, b"ERR\none\nskip\nerr");
+        assert_eq!(out, "^err\t2\tL1 L4\n<stdin>\n1:ERR\n2-one\n--\n4:err\n");
+        let (_, out, _) = search_stdin(true, &args, &dir, b"normal\n");
+        assert_eq!(out, "^err\t0\n");
+        for flag in ["-B6", "-A6", "-C9999999"] {
+            assert_eq!(search(true, &["--counts", "--examples=1", flag, "err"], &dir).0, 2);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_counts_examples_context_isolates_files_and_bounds_long_rows() {
+        let dir = canonical_temp_dir("counts_context_files");
+        write_file(&dir, "logs/z", "hit\nlast\n");
+        write_file(&dir, "logs/a", "first\nhit\n");
+        write_file(&dir, "logs/zz", "other\nhit\n");
+        let args = ["--counts", "--examples=2", "-C2", "hit", "logs"];
+        for _ in 0..3 {
+            let (code, out, err) = search(true, &args, &dir);
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(out, "hit\t3\n  logs/a:2\n  logs/z:1\nlogs/a\n1-first\n2:hit\nlogs/z\n1:hit\n2-last\n");
+        }
+        let long = "界".repeat(5000);
+        let input = format!("a{long}\nstart{long}end\nb{long}");
+        let args = ["--counts", "--examples=1", "-C1", "-e", "^start", "-e", "end$", "wide.txt"];
+        write_file(&dir, "wide.txt", &input);
+        let (_, out, _) = search(true, &args, &dir);
+        assert!(out.contains("2:start界") && out.contains("界end\n"), "{out}");
+        assert!(out.contains("1-a界") && out.contains("3-b界") && !out.contains('�'));
+        assert!(out.len() < 1100);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
